@@ -1,8 +1,8 @@
 batch_size: 1
-height: 512
-width: 512
-reference_image_height: 512
-reference_image_width: 512
+height: 256
+width: 256
+reference_image_height: 256
+reference_image_width: 256
 temporal_adaptive_step: 4
 temporal_window_size: 4
 num_inference_steps: 4

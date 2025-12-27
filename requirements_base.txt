@@ -2,7 +2,7 @@ torch==2.1.0
 torchvision==0.16.0
 accelerate==1.12.0
 av # if there is a error when you install av, try to use "av" instead of "av==11.0.0"
-decord==0.6.0
+eva-decord==0.6.1 #decord==0.6.0
 diffusers==0.27.0
 einops==0.8.1
 fastapi==0.117.1
@@ -22,6 +22,6 @@ starlette==0.48.0
 tqdm==4.67.1
 transformers==4.36.2
 uvicorn[standard]
-xformers==0.0.22.post7
+#xformers==0.0.22.post7
 peft==0.10.0
 python-multipart==0.0.20

@@ -55,10 +55,15 @@ class Upsample3D(nn.Module):
         if self.use_conv_transpose:
             raise NotImplementedError
 
-        # Cast to float32 to as 'upsample_nearest2d_out_frame' op does not support bfloat16
+        # --- FIX: ROBUST MAC MPS 3D UPSAMPLE ---
+        # 1. Capture the original device (likely 'mps:0') and dtype
+        target_device = hidden_states.device
+        target_dtype = hidden_states.dtype
+
         dtype = hidden_states.dtype
-        if dtype == torch.bfloat16:
-            hidden_states = hidden_states.to(torch.float32)
+        # 2. Cast to Float32 to avoid "not implemented for Half" crash
+        if target_dtype == torch.float16 or target_dtype == torch.bfloat16:
+            hidden_states = hidden_states.to(dtype=torch.float32)
 
         # upsample_nearest_nhwc fails with large batch sizes. see https://github.com/huggingface/diffusers/issues/984
         if hidden_states.shape[0] >= 64:
@@ -75,9 +80,13 @@ class Upsample3D(nn.Module):
                 hidden_states, size=output_size, mode="nearest"
             )
 
-        # If the input is bfloat16, we cast back to bfloat16
-        if dtype == torch.bfloat16:
-            hidden_states = hidden_states.to(dtype)
+       # 4. CRITICAL: Force the result back to the Mac GPU (MPS) if it fell back to CPU
+        if hidden_states.device != target_device:
+            hidden_states = hidden_states.to(device=target_device)
+    
+        # 5. Cast back to original precision (Float16)
+        if target_dtype == torch.float16 or target_dtype == torch.bfloat16:
+            hidden_states = hidden_states.to(dtype=target_dtype)
 
         # if self.use_conv:
         #     if self.name == "conv":

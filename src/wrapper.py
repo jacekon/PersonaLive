@@ -6,6 +6,7 @@ from PIL import Image
 import time
 import gc
 import cv2
+from einops import rearrange
 from src.models.unet_2d_condition import UNet2DConditionModel
 from src.models.pose_guider import PoseGuider
 from src.models.motion_encoder.encoder import MotEncoder
@@ -29,17 +30,39 @@ def map_device(device_or_str):
 class PersonaLive:
     def __init__(self, args, device=None):
         cfg = OmegaConf.load(args.config_path)
-        if(device is None):
-            self.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+        # 1. Initial Device Assignment
+        if device is None:
+            if torch.cuda.is_available():
+                self.device = torch.device("cuda")
+            elif torch.backends.mps.is_available():
+                self.device = torch.device("mps")
+            else:
+                self.device = torch.device("cpu")
         else:
+            # This sets self.device to 'cpu' because the script requested it
             self.device = map_device(device)
 
+        # 2. THE OVERRIDE: Catch if we are on CPU but have a Mac GPU
+        if self.device.type == 'cpu' and torch.backends.mps.is_available():
+            print("Apple Silicon (MPS) detected! Overriding 'cpu' to 'mps' for speed.")
+            self.device = torch.device("mps")
+
+        # 3. Setup Config vars
         self.temporal_adaptive_step = cfg.temporal_adaptive_step
         self.temporal_window_size = cfg.temporal_window_size
 
+        # 4. Smart Dtype Selection (Enable FP16 for MPS)
         if cfg.dtype == "fp16":
-            self.numpy_dtype = np.float16
-            self.dtype = torch.float16
+            # Only force FP32 if we are strictly on CPU (MPS handles FP16 fine)
+            if self.device.type == 'cpu':
+                print("Warning: FP16 requested but running on CPU. Forcing FP32.")
+                self.numpy_dtype = np.float32
+                self.dtype = torch.float32
+            else:
+                # This runs for CUDA and MPS
+                self.numpy_dtype = np.float16
+                self.dtype = torch.float16
         elif cfg.dtype == "fp32":
             self.numpy_dtype = np.float32
             self.dtype = torch.float32
@@ -114,8 +137,36 @@ class PersonaLive:
         )
         self.image_encoder = CLIPVisionModelWithProjection.from_pretrained(
             cfg.image_encoder_path,
-        ).to(device=self.device, dtype=self.dtype)
+        ).to(device=self.device).float()#, dtype=self.dtype)
 
+        # --- FIX: SPECIFIC MEMORY OPTIMIZATION ---
+        print("Applying Memory Optimizations to loaded models...")
+
+        # 1. Optimize the main 3D Denoising UNet (The biggest memory hog)
+        # This fixes the "8GB allocation" crash in scaled_dot_product_attention
+        if hasattr(self.denoising_unet, "set_attention_slice"):
+            print("-> Enabling Attention Slicing for Denoising UNet")
+            self.denoising_unet.set_attention_slice("auto")
+
+        # 2. Optimize the Reference UNet
+        if hasattr(self.reference_unet, "set_attention_slice"):
+            print("-> Enabling Attention Slicing for Reference UNet")
+            self.reference_unet.set_attention_slice("auto")
+
+        # 3. Optimize the VAE (prevents crash during image decoding)
+        #if hasattr(self.vae, "enable_slicing"):
+        #    print("-> Enabling VAE Slicing")
+        #    self.vae.enable_slicing()
+        
+        # Enable tiling if slicing isn't enough (Optional, slightly slower but safer)
+        #if hasattr(self.vae, "enable_tiling"):
+        #    print("-> Enabling VAE Tiling")
+        #    self.vae.enable_tiling()
+
+        # 4. Clear MPS Cache to free up setup memory
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        
         # miscellaneous
         self.scheduler = DDIMScheduler(**sched_kwargs)
         self.timesteps = torch.tensor([999, 666, 333, 0], device=self.device).long()
@@ -138,19 +189,62 @@ class PersonaLive:
         self.count = 0
         self.num_khf = 0
 
-        self.latents_pile = deque([])
+        # Limit history to 16 items max. Oldest items fall off automatically.
+        self.latents_pile = deque([], maxlen=16)
         self.pose_pile = deque([])
         self.motion_pile = deque([])
         
         self.cfg = cfg
-        torch.cuda.empty_cache()
+        # --- FIX: FORCE SCHEDULER DATA TO MAC GPU ---
+        # The scheduler defaults to CPU, but we need it on MPS to match the timesteps.
+        # --- FIX: SCHEDULER PRECISION ---
+        # Force the scheduler's internal tables to Float32 to prevent video drift (Green Screen)
+        if hasattr(self.scheduler, 'alphas_cumprod') and self.scheduler.alphas_cumprod is not None:
+            self.scheduler.alphas_cumprod = self.scheduler.alphas_cumprod.to(device=self.device, dtype=torch.float32)
+            
+        if hasattr(self.scheduler, 'final_alpha_cumprod') and self.scheduler.final_alpha_cumprod is not None:
+             if torch.is_tensor(self.scheduler.final_alpha_cumprod):
+                self.scheduler.final_alpha_cumprod = self.scheduler.final_alpha_cumprod.to(device=self.device, dtype=torch.float32)
+        # --------------------------------
+        # --- FIX: CORRECT CACHE CLEARING FOR MAC ---
+        # "torch.cuda.empty_cache()" does nothing on Mac. We need the MPS version.
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        # -------------------------------------------
+        # --- FIX: MAC STABILITY PATCH V3 (The "Hook" Method) ---
+        print("Applying Mac Stability Patch (FP32 Calc -> FP16 Output)...")
 
+        # 1. Force VAE to Float32 (Fixes "Colorful Noise" and Black Screens)
+        # The VAE is isolated and sensitive, so we keep it fully in F32.
+        self.vae = self.vae.to(dtype=torch.float32)
+
+        # 2. Define the Hook: Converts F32 outputs back to F16
+        # This fixes the "mps.add op requires same element type" crash.
+        def cast_output_to_half(module, inputs, output):
+            if output.dtype != torch.float16:
+                return output.to(dtype=torch.float16)
+            return output
+
+        # 3. Apply FP32 Norms + Hook to all other models
+        # This prevents "Infinity" crashes while keeping the network compatible.
+        models_to_patch = [self.denoising_unet, self.reference_unet, self.motion_encoder, self.pose_guider]
+        
+        for model in models_to_patch:
+            if model is not None:
+                for name, module in model.named_modules():
+                    # Find the layers that cause math errors on Mac
+                    if isinstance(module, (torch.nn.GroupNorm, torch.nn.LayerNorm)):
+                        module.float() # Force calculation in F32
+                        module.register_forward_hook(cast_output_to_half) # Force output back to F16
+        # -------------------------------------------------------
         if args.acceleration == "xformers":
             try:
                 self.enable_xformers_memory_efficient_attention()
             except Exception as e:
                 print("Failed to enable xformers:", e)
-
+        
     def enable_xformers_memory_efficient_attention(self):
         self.reference_unet.enable_xformers_memory_efficient_attention()
         self.denoising_unet.enable_xformers_memory_efficient_attention()
@@ -174,7 +268,7 @@ class PersonaLive:
         )  # (bs, c, width, height)
         clip_image_embeds = self.image_encoder(
             clip_image.to(self.image_encoder.device, dtype=self.image_encoder.dtype)
-        ).image_embeds
+        ).image_embeds.to(dtype=self.dtype)
         self.encoder_hidden_states = clip_image_embeds.unsqueeze(1)
         ref_image_tensor = ref_image_tensor.to(
             dtype=self.vae.dtype, device=self.vae.device
@@ -182,6 +276,7 @@ class PersonaLive:
         self.ref_image_tensor = ref_image_tensor.squeeze(0)
         ref_image_latents = self.vae.encode(ref_image_tensor).latent_dist.mean
         ref_image_latents = ref_image_latents * 0.18215  # (b, 4, h, w)
+        ref_image_latents = ref_image_latents.to(dtype=self.dtype)        
         self.reference_unet(
             ref_image_latents.to(self.reference_unet.device),
             torch.zeros((self.batch_size,),dtype=self.dtype,device=self.reference_unet.device),
@@ -190,10 +285,10 @@ class PersonaLive:
         )
         self.reference_control_reader.update(self.reference_control_writer)
         self.encoder_hidden_states = self.encoder_hidden_states.to(self.device)
-
+        
         ref_cond_tensor = self.cond_image_processor.preprocess(
-            ref_image, height=256, width=256
-        ).to(device=self.device, dtype=self.pose_encoder.dtype)  # (1, c, h, w)
+            ref_image, height=self.cfg.height, width=self.cfg.width
+        ).to(device=self.device, dtype=self.pose_encoder.dtype)
         self.ref_cond_tensor = ref_cond_tensor / 2 + 0.5 # to [0, 1]
         self.ref_image_latents = ref_image_latents
 
@@ -273,14 +368,20 @@ class PersonaLive:
 
     @torch.no_grad()
     def process_input(self, images):
+        # --- FIX: INPUT SANITIZATION ---
+        # Ensure images are [0, 1] before processing.
+        # If they are [-1, 1], shift them.
+        if images.min() < 0:
+            images = (images / 2) + 0.5
+        # -------------------------------
         batch_size = self.batch_size
         device = self.device
         temporal_window_size = self.temporal_window_size
         temporal_adaptive_step = self.temporal_adaptive_step
 
-        tgt_cond_tensor = self.fast_resize(images, 256, 256)
+        tgt_cond_tensor = self.cond_image_processor.preprocess(images, height=self.cfg.height, width=self.cfg.width).to(device=self.device, dtype=self.dtype)
         tgt_cond_tensor = tgt_cond_tensor / 2 + 0.5
-
+        
         if self.first_frame:
             mot_bbox_param, kps_ref, kps_frame1, kps_dri = self.pose_encoder.interpolate_kps_online(self.ref_cond_tensor, tgt_cond_tensor, num_interp=12+1)
             self.kps_ref = kps_ref
@@ -299,6 +400,7 @@ class PersonaLive:
             motion_face = [ref_face]
             for i, frame in enumerate(images):
                 motion_face.append(self.crop_face_tensor(frame, boxes[i]))
+            motion_face = [t.to(device=self.device, dtype=self.dtype) for t in motion_face]
             pose_cond_tensor = torch.cat(motion_face, dim=0).transpose(0, 1)
             pose_cond_tensor = pose_cond_tensor.unsqueeze(0)
             # pose_cond_tensor = pose_cond_tensor.to(
@@ -322,6 +424,9 @@ class PersonaLive:
                 motion_face.append(self.crop_face_tensor(frame, boxes[i]))
             pose_cond_tensor = torch.cat(motion_face, dim=0).transpose(0, 1)
             pose_cond_tensor = pose_cond_tensor.unsqueeze(0)
+            # --- FIX: Ensure Input is on Mac GPU (MPS) ---
+            # Forces the tensor to the correct device/dtype right before the model uses it
+            pose_cond_tensor = pose_cond_tensor.to(device=self.device, dtype=self.dtype)        
             motion_hidden_states = self.motion_encoder(pose_cond_tensor)
             self.motion_pile.append(motion_hidden_states)
 
@@ -343,7 +448,30 @@ class PersonaLive:
         jump = 1
         motion_hidden_state = torch.cat(list(self.motion_pile), dim=1)
         pose_cond_fea=torch.cat(list(self.pose_pile), dim=2)
-
+        # --- FIX: FORCE POSE RESOLUTION TO MATCH VIDEO (256x256) ---
+        # The pose pile might allow 512px (size 64), but video is 256px (size 32).
+        # We must resize the entire 5D tensor (Batch, Channel, Frames, Height, Width).
+        
+        target_h = self.cfg.height // 8
+        target_w = self.cfg.width // 8
+        
+        if pose_cond_fea.shape[-1] != target_w:
+            # 1. Flatten Batch and Frames to allow 2D resizing
+            b, c, f, h, w = pose_cond_fea.shape
+            pose_cond_fea = rearrange(pose_cond_fea, "b c f h w -> (b f) c h w")
+            
+            # 2. Resize to 32x32 (for 256px video)
+            pose_cond_fea = torch.nn.functional.interpolate(
+                pose_cond_fea, 
+                size=(target_h, target_w), 
+                mode="bilinear", 
+                align_corners=False,
+                antialias=False
+            )
+            
+            # 3. Restore original 5D shape
+            pose_cond_fea = rearrange(pose_cond_fea, "(b f) c h w -> b c f h w", f=f)
+        # -----------------------------------------------------------
         idx_to_add = []
         if self.count > 8:
             idx_to_add, self.motion_bank, idx_his = self.calculate_dis(self.motion_bank, motion_hidden_state, threshold=17.)
@@ -361,13 +489,37 @@ class PersonaLive:
                 pose_cond_fea=pose_cond_fea,
                 return_dict=False,
             )[0]
-
+            # --- FIX: SAFETY CLAMP ---
+            # Prevent values from exploding to Infinity
+            noise_pred = torch.nan_to_num(noise_pred, nan=0.0, posinf=1.0, neginf=-1.0)
+            noise_pred = noise_pred.clamp(-10, 10) 
+            # -------------------------
             clip_length = noise_pred.shape[2]
+            
             mid_noise_pred = rearrange(noise_pred, 'b c f h w -> (b f) c h w')
             mid_latents = rearrange(latents_model_input, 'b c f h w -> (b f) c h w')
+
+            # --- FIX: SCHEDULER PRECISION (Fixes Green Noise) ---
+            # 1. Cast inputs to Float32 so the math is accurate
+            mid_noise_pred = mid_noise_pred.float()
+            mid_latents = mid_latents.float()
+            
+            # 2. Run the Step in Float32
             latents_model_input, pred_original_sample = self.scheduler.step(
                 mid_noise_pred, timesteps, mid_latents, generator=self.generator, return_dict=False
             )
+
+            # --- FIX: CLAMP FEEDBACK LOOP ---
+            # Prevent the "Green Screen" drift by keeping values sane
+            pred_original_sample = pred_original_sample.clamp(-5, 5)
+            latents_model_input = latents_model_input.clamp(-5, 5)
+            # --------------------------------
+
+            # 3. Cast results back to FP16 for the next loop
+            latents_model_input = latents_model_input.to(dtype=self.dtype)
+            pred_original_sample = pred_original_sample.to(dtype=self.dtype)
+            # ----------------------------------------------------
+
             latents_model_input = rearrange(latents_model_input, '(b f) c h w -> b c f h w', f=clip_length)
             pred_original_sample = rearrange(pred_original_sample, '(b f) c h w -> b c f h w', f=clip_length)
             latents_model_input = torch.cat([
@@ -396,9 +548,38 @@ class PersonaLive:
         latents = self.latents_pile.popleft()
         latents = 1 / 0.18215 * latents
         latents = rearrange(latents, "b c f h w -> (b f) c h w")
-        video = self.vae.decode(latents).sample
+
+        # --- FIX: SMART VAE DECODE ---
+        # MPS (Apple Silicon) produces Green/Black screens with VAE.
+        # We detect MPS and offload ONLY the decode step to CPU.
+        # Linux/Windows users stay on GPU.
+        
+        if self.device.type == "mps":
+            decode_device = "cpu"
+        else:
+            decode_device = self.device
+
+        # 1. Move Latents to the safe device (and Force Float32)
+        latents_to_decode = latents.to(device=decode_device, dtype=torch.float32)
+        
+        # 2. Move VAE to the safe device (if not already there)
+        if self.vae.device.type != decode_device:
+            self.vae = self.vae.to(decode_device)
+            # Ensure VAE is in Float32 for color accuracy
+            self.vae = self.vae.to(dtype=torch.float32)
+
+        # 3. Decode
+        video = self.vae.decode(latents_to_decode).sample
+        # -----------------------------
+
         video = rearrange(video, "b c h w -> b h w c")
-        video = (video / 2 + 0.5).clamp(0, 1)
-        video = video.cpu().numpy()
+        # Standardize to 0..1
+        video = ((video / 2) + 0.5).clamp(0.0, 1.0)
+        
+        # Handle device movement for numpy conversion
+        if video.device.type != "cpu":
+            video = video.cpu()
+            
+        video = video.numpy()
         self.count += 1
         return video

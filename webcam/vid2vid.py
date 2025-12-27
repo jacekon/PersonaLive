@@ -85,7 +85,11 @@ class Pipeline:
         self.reference_queue.put(ref_image)
 
     def produce_outputs(self) -> List[Image.Image]:
-        qsize = self.output_queue.qsize()
+        try:
+            qsize = self.output_queue.qsize()
+        except NotImplementedError:
+            # qsize() is not supported on macOS
+            qsize = 0 if self.output_queue.empty() else 1        
         results = []
         for _ in range(qsize):
             results.append(array_to_image(self.output_queue.get()))
@@ -132,7 +136,7 @@ def generate_process(
         if restart_event.is_set():
             clear_queue(input_queue)
             restart_event.clear()
-        print("input_queue size = ", input_queue.qsize())
+        #print("input_queue size = ", input_queue.qsize())
         images = read_images_from_queue(input_queue, chunk_size, device, stop_event)
         images = torch.cat(images, dim=0)
         

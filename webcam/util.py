@@ -61,25 +61,66 @@ def is_firefox(user_agent: str) -> bool:
     return "Firefox" in user_agent
 
 
+#def read_images_from_queue(queue, num_frames_needed, device, stop_event=None, prefer_latest=False):
+#    while queue.qsize() < num_frames_needed:
+#        if stop_event and stop_event.is_set():
+#            return None
+#        time.sleep(0.01)
+#
+#    if prefer_latest:
+#        read_size = queue.qsize()
+#    else:
+#        read_size = min(queue.qsize(), num_frames_needed * 3)
+#    images = []
+#    for _ in range(read_size):
+#        images.append(queue.get())
+#
+#    if prefer_latest:
+#        return images[-num_frames_needed:]
+#    else:
+#        return select_images(images, num_frames_needed)
+##
 def read_images_from_queue(queue, num_frames_needed, device, stop_event=None, prefer_latest=False):
-    while queue.qsize() < num_frames_needed:
+    import time
+    from queue import Empty
+
+    images = []
+
+    # --- STEP 1: Blocking wait for the minimum required frames ---
+    while len(images) < num_frames_needed:
         if stop_event and stop_event.is_set():
             return None
-        time.sleep(0.01)
+        try:
+            # Try to get a frame. Timeout allows us to check stop_event periodically.
+            img = queue.get(timeout=0.01)
+            images.append(img)
+        except Empty:
+            continue
 
-    if prefer_latest:
-        read_size = queue.qsize()
-    else:
-        read_size = min(queue.qsize(), num_frames_needed * 3)
-    images = []
-    for _ in range(read_size):
-        images.append(queue.get())
+    # --- STEP 2: Drain extra frames (simulating qsize logic) ---
+    # Original logic: 
+    #   if prefer_latest -> read ALL available
+    #   else -> read up to 3 * num_frames_needed
+    
+    max_to_read = float('inf') if prefer_latest else (num_frames_needed * 3)
 
+    while len(images) < max_to_read:
+        try:
+            # Non-blocking get. If queue is empty, we stop immediately.
+            # This is equivalent to checking qsize() and seeing it's empty.
+            img = queue.get_nowait()
+            images.append(img)
+        except Empty:
+            break
+
+    # --- STEP 3: Return the correct subset (Original Logic) ---
     if prefer_latest:
+        # Return the newest frames, discard the old ones to reduce lag
         return images[-num_frames_needed:]
     else:
+        # Use the original helper function
         return select_images(images, num_frames_needed)
-
+##
 
 def select_images(images, num_images: int):
     if len(images) < num_images:

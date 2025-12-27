@@ -1,4 +1,6 @@
 import os
+# DISBALE MPS MEMORY LIMIT (Allows using Swap memory instead of crashing)
+os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
 import signal
 import sys
 import json
@@ -24,7 +26,13 @@ from webcam.util import pil_to_frame, bytes_to_pil, is_firefox, bytes_to_tensor
 from webcam.connection_manager import ConnectionManager, ServerFullException
 import multiprocessing as mp
 
-from webcam.vid2vid_trt import Pipeline as Pipeline_trt
+#from webcam.vid2vid_trt import Pipeline as Pipeline_trt
+try:
+    from webcam.vid2vid_trt import Pipeline as Pipeline_trt
+except ImportError:
+    Pipeline_trt = None
+    print("Warning: TensorRT pipeline could not be imported. Ignoring because you are on Mac.")
+
 from webcam.vid2vid import Pipeline
 
 mimetypes.add_type("application/javascript", ".js")
